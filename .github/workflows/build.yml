@@ -1,451 +1,1198 @@
-name: Build Marble Kernel
+# ============================================================================
+# Sea Kernel - Xiaomi Redmi 10 2022 (selene / MT6769, kernel 4.14)
+# Target ROM : MIUI 14 (Android 13) stock / custom berbasis stock
+# Fitur      : BakaSU terbaru + SUSFS v2.4 (inline hook) + TCP BBR & Westwood
+#              + KSPP hardening (profil balanced / strict) + SELinux enforcing
+#              + AnyKernel3 A/B slot (selene)
+#
+# Toolchain  : Clang 10.0.6 (crDroid prebuilt) + Android GCC 4.9 binutils
+#              (aarch64) - sama dengan build.config.mtk.aarch64 stock.
+#              vDSO32 di-compile Clang dengan --target=arm-linux-gnueabi (lld).
+#
+# Catatan    :
+# - Workflow ini self-contained: taruh di .github/workflows/build.yml lalu
+#   jalankan lewat tab Actions -> Run workflow.
+# - BakaSU di kernel 4.14 memakai mode "SUSFS Inline Hook" (CONFIG_KSU_SUSFS),
+#   sehingga kernel wajib dipatch SUSFS + inline hook BakaSU.
+# - Patch SUSFS 4.14 diambil dari port NonGKI (JackA1ltman) yang mengikuti API
+#   SUSFS terbaru (v2.4.0) dan kompatibel dengan BakaSU main terbaru.
+# ============================================================================
+
+name: Build Sea Kernel Selene (BakaSU + SUSFS + BBR/Westwood)
 
 on:
   workflow_dispatch:
-  push:
-    branches: [ main, master ]
+    inputs:
+      kernel_repo:
+        description: "URL source kernel"
+        default: "https://github.com/Kentanglu/Sea_Kernel-Selene.git"
+      kernel_branch:
+        description: "Branch kernel (kosong = default branch repo)"
+        default: "sea-release"
+      defconfig:
+        description: "Nama defconfig di arch/arm64/configs"
+        default: "selene_defconfig"
+      root_solution:
+        description: "Root solution: bakasu (BakaSU + SUSFS inline hook) / none"
+        type: choice
+        options:
+          - bakasu
+          - none
+        default: bakasu
+      bakasu_repo:
+        description: "Repo BakaSU"
+        default: "https://github.com/Baka-SU/BakaSU.git"
+      bakasu_ref:
+        description: "Ref BakaSU: auto = commit terbaru branch default; atau tag/branch/commit"
+        default: "auto"
+      susfs_repo:
+        description: "Repo patch SUSFS 4.14 (NonGKI port)"
+        default: "https://github.com/JackA1ltman/NonGKI_Kernel_Build_2nd.git"
+      susfs_ref:
+        description: "Commit/branch/tag patch SUSFS 4.14 (default: commit teruji 9cf4a5c; isi mainline untuk terbaru)"
+        default: "9cf4a5cf8598f4ed0cb4ecf3513702eaf0d32a4b"
+      default_tcp_cong:
+        description: "Default TCP congestion control (Westwood, BBR, CUBIC tetap built-in)"
+        type: choice
+        options:
+          - bbr
+          - westwood
+          - cubic
+        default: bbr
+      security_profile:
+        description: "Keamanan: balanced (KSPP penuh), strict (+ init_on_alloc/free + zero-init stack), off (default source)"
+        type: choice
+        options:
+          - balanced
+          - strict
+          - off
+        default: balanced
+
+permissions:
+  contents: read
 
 jobs:
-  build:
-    runs-on: ubuntu-22.04
-    timeout-minutes: 240
+  build-kernel:
+    name: Sea Kernel 4.14 selene (BakaSU + SUSFS + BBR/Westwood)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Toolchain prebuilt (x86_64)
+      CLANG_URL: "https://codeload.github.com/crdroidandroid/android_prebuilts_clang_host_linux-x86_clang-6364210/tar.gz/refs/heads/10.0"
+      GCC64_URL: "https://codeload.github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9/tar.gz/refs/heads/lineage-19.1"
+      # AnyKernel3 khusus selene (A/B slot, layout MTK)
+      AK3_REPO: "https://github.com/noticesax/AnyKernel3.git"
+      AK3_BRANCH: "Selene"
 
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
-
-      - name: Install Dependencies
+      - name: Siapkan metadata build
+        id: meta
+        env:
+          ROOT_SOLUTION_IN: ${{ inputs.root_solution }}
+          DEFAULT_TCP_CONG_IN: ${{ inputs.default_tcp_cong }}
+          SECURITY_PROFILE_IN: ${{ inputs.security_profile }}
+          RUN_NUMBER: ${{ github.run_number }}
         run: |
-          sudo apt-get update
-          # Menghapus paket multilib/lib32 yang konflik dengan aarch64
-          sudo apt-get install -y bc bison build-essential ccache curl flex \
-            git gnupg gperf imagemagick libelf-dev liblz4-tool \
-            libncurses5 libncurses5-dev libsdl1.2-dev libssl-dev libxml2 \
-            libxml2-utils lzop pngcrush rsync schedtool squashfs-tools \
-            xsltproc zip zlib1g-dev python3 device-tree-compiler \
-            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
-
-      - name: Build Pipeline
-        run: |
-          set -Eeuo pipefail
-          trap 'echo -e "\n\033[1;31m[FAIL] line $LINENO — $BASH_COMMAND\033[0m" >&2' ERR
-
-          WORKDIR="$PWD"
-          KERNEL_REPO="https://github.com/Pzqqt/android_kernel_xiaomi_marble.git"
-          KERNEL_BRANCH_PRIMARY="Melt"
-          KERNEL_BRANCH_FALLBACK="android12-5.10"
-          KSU_SETUP_URL="https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh"
-          SUSFS_REPO="https://github.com/Star-Seven/susfs4ksu.git"
-          BBRV3_SRC="https://raw.githubusercontent.com/google/bbr/v3/net/ipv4/tcp_bbr.c"
-          CVE_CHECKER_REPO="https://github.com/Divested-Mobile/CVE_Checker.git"
-          ANYKERNEL_REPO="https://github.com/osm0sis/AnyKernel3.git"
-          ANYKERNEL_BRANCH="master"
-
-          ARCH="arm64"
-          SUBARCH="arm64"
-          CROSS_COMPILE="aarch64-linux-gnu-"
-          CC="${CC:-clang}"
-          OUT="$WORKDIR/out"
-          JOBS="${JOBS:-$(nproc --all)}"
-
-          ENABLE_SUSFS=1
-          ENABLE_FARIAN=1
-          ENABLE_BBRV3=1
-          ENABLE_CVE=1
-          ENABLE_RESUSFS_MODULE=0
-
-          # ------------------------------------------------------------------ helpers ---
-          log()  { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
-          warn() { printf '\033[1;33m[WARN] %s\033[0m\n' "$*"; }
-          die()  { printf '\033[1;31m[FAIL] %s\033[0m\n' "$*" >&2; exit 1; }
-          need() { command -v "$1" >/dev/null 2>&1 || die "missing command: $1"; }
-
-          need git
-          need make
-          need "$CC"
-          need bc
-          need python3
-          need zip
-          need curl
-
-          mkdir -p "$WORKDIR"
-          cd "$WORKDIR"
-
-          # ================================================================ 1. KERNEL ==
-          log "Kernel source"
-          if [ ! -d kernel/.git ]; then
-              if git ls-remote --heads "$KERNEL_REPO" "$KERNEL_BRANCH_PRIMARY" | grep -q .; then
-                  git clone --depth=1 -b "$KERNEL_BRANCH_PRIMARY" "$KERNEL_REPO" kernel
-              else
-                  warn "branch $KERNEL_BRANCH_PRIMARY not found — falling back"
-                  git clone --depth=1 -b "$KERNEL_BRANCH_FALLBACK" "$KERNEL_REPO" kernel
-              fi
+          set -euo pipefail
+          case "$SECURITY_PROFILE_IN" in
+            balanced) SEC_TAG="hardened" ;;
+            strict)   SEC_TAG="hardened-strict" ;;
+            off)      SEC_TAG="standard" ;;
+            *) echo "::error::security_profile tidak dikenal: $SECURITY_PROFILE_IN"; exit 1 ;;
+          esac
+          if [ "$ROOT_SOLUTION_IN" = "bakasu" ]; then
+            ROOT_TAG="BakaSU-SUSFS"
           else
-              log "kernel/ already present — reusing"
+            ROOT_TAG="no-root"
+          fi
+          ZIP_NAME="SeaKernel-selene-${ROOT_TAG}-${DEFAULT_TCP_CONG_IN}-${SEC_TAG}-${RUN_NUMBER}.zip"
+          {
+            echo "ROOT_SOLUTION=${ROOT_SOLUTION_IN}"
+            echo "DEFAULT_TCP_CONG=${DEFAULT_TCP_CONG_IN}"
+            echo "SECURITY_PROFILE=${SECURITY_PROFILE_IN}"
+            echo "SEC_TAG=${SEC_TAG}"
+            echo "ROOT_TAG=${ROOT_TAG}"
+            echo "ZIP_NAME=${ZIP_NAME}"
+          } >> "$GITHUB_ENV"
+          echo "zip_name=${ZIP_NAME}" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Sea Kernel Selene build"
+            echo ""
+            echo "- Device : Xiaomi Redmi 10 2022 (\`selene\`, MT6769, kernel 4.14, MIUI 14 / Android 13)"
+            echo "- Root   : \`${ROOT_TAG}\`"
+            echo "- TCP    : default \`${DEFAULT_TCP_CONG_IN}\` (Westwood + BBR + CUBIC built-in)"
+            echo "- Security: \`${SECURITY_PROFILE_IN}\`"
+            echo "- ZIP    : \`${ZIP_NAME}\`"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Free disk space
+        run: |
+          set -euo pipefail
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost \
+            /usr/share/swift \
+            /usr/lib/jvm 2>/dev/null || true
+          sudo apt-get clean
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ca-certificates ccache cpio curl \
+            device-tree-compiler file flex git libelf-dev libssl-dev \
+            libncurses-dev lz4 patch python3 rsync \
+            unzip xz-utils zip zlib1g-dev
+
+      - name: Resolve versi BakaSU terbaru & commit SUSFS
+        id: versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BAKASU_REPO_IN: ${{ inputs.bakasu_repo }}
+          BAKASU_REF_IN: ${{ inputs.bakasu_ref }}
+          SUSFS_REPO_IN: ${{ inputs.susfs_repo }}
+          SUSFS_REF_IN: ${{ inputs.susfs_ref }}
+        run: |
+          set -euo pipefail
+          retry() {
+            local attempt=1
+            until "$@"; do
+              if [ "$attempt" -ge 4 ]; then
+                echo "::error::Gagal setelah 4 percobaan: $*"
+                return 1
+              fi
+              sleep $((attempt * 3))
+              attempt=$((attempt + 1))
+            done
+          }
+          resolve_ref() {
+            local repo="$1" ref="$2"
+            if [[ "$ref" =~ ^[0-9a-fA-F]{40}$ ]]; then
+              printf '%s\n' "$ref"
+              return 0
+            fi
+            retry git ls-remote "$repo" "refs/heads/$ref" "refs/tags/$ref" "refs/tags/$ref^{}" 2>/dev/null \
+              | awk '$2 ~ /^refs\/(heads|tags)\// {
+                  if ($2 ~ /\^\{\}$/) peeled=$1; else plain=$1
+                } END { print (peeled ? peeled : plain) }'
+          }
+
+          BAKASU_REPO="$BAKASU_REPO_IN"
+          BAKASU_REF_LABEL=""
+          BAKASU_COMMIT=""
+          if [ -z "$BAKASU_REF_IN" ] || [ "$BAKASU_REF_IN" = "auto" ]; then
+            HEAD_REF=$(retry git ls-remote --symref "$BAKASU_REPO" HEAD)
+            BAKASU_DEFAULT_BRANCH=$(printf '%s\n' "$HEAD_REF" | awk '/^ref: refs\/heads\// { sub(/^refs\/heads\//, "", $2); print $2; exit }')
+            BAKASU_COMMIT=$(printf '%s\n' "$HEAD_REF" | awk '$2 == "HEAD" { print $1; exit }')
+            BAKASU_REF_LABEL="${BAKASU_DEFAULT_BRANCH:-main} (HEAD terbaru)"
+          else
+            BAKASU_REF_LABEL="$BAKASU_REF_IN"
+            BAKASU_COMMIT=$(resolve_ref "$BAKASU_REPO" "$BAKASU_REF_IN")
+          fi
+          if [ -z "$BAKASU_COMMIT" ]; then
+            echo "::error::Tidak bisa resolve BakaSU ref '$BAKASU_REF_IN' dari $BAKASU_REPO"
+            exit 1
+          fi
+
+          SUSFS_REPO="$SUSFS_REPO_IN"
+          SUSFS_REF_LABEL="$SUSFS_REF_IN"
+          SUSFS_COMMIT=$(resolve_ref "$SUSFS_REPO" "$SUSFS_REF_IN")
+          if [ -z "$SUSFS_COMMIT" ]; then
+            echo "::error::Tidak bisa resolve SUSFS ref '$SUSFS_REF_IN' dari $SUSFS_REPO"
+            exit 1
+          fi
+
+          # BakaSU Manager APK (rilis terbaru) - opsional, jangan gagalkan build kalau API gagal
+          BAKASU_APK_URL=""
+          BAKASU_APK_NAME=""
+          BAKASU_RELEASE_TAG=""
+          API_PATH=$(printf '%s' "$BAKASU_REPO" | sed -E 's#^https?://github\.com/##; s#\.git$##')
+          if [ "$API_PATH" != "$BAKASU_REPO" ]; then
+            API_JSON="$RUNNER_TEMP/bakasu-release.json"
+            if curl -fsSL --retry 3 --retry-delay 3 \
+                 -H "Authorization: Bearer $GH_TOKEN" \
+                 -H "Accept: application/vnd.github+json" \
+                 "https://api.github.com/repos/${API_PATH}/releases/latest" -o "$API_JSON"; then
+              python3 - "$API_JSON" > "$RUNNER_TEMP/bakasu-apk.env" <<'PY'
+          import json, sys
+          try:
+              d = json.load(open(sys.argv[1]))
+          except Exception:
+              d = {}
+          assets = d.get("assets") or []
+          pick = None
+          for want_arm64 in (True, False):
+              for a in assets:
+                  n = a.get("name", "")
+                  if not n.endswith(".apk") or "wear" in n:
+                      continue
+                  if want_arm64 and "arm64-v8a" not in n:
+                      continue
+                  pick = a
+                  break
+              if pick:
+                  break
+          print("BAKASU_APK_URL=" + (pick.get("browser_download_url", "") if pick else ""))
+          print("BAKASU_APK_NAME=" + (pick.get("name", "") if pick else ""))
+          print("BAKASU_RELEASE_TAG=" + (d.get("tag_name") or ""))
+          PY
+              . "$RUNNER_TEMP/bakasu-apk.env"
+            else
+              echo "::warning::Gagal mengambil rilis BakaSU Manager dari GitHub API; APK manager akan dilewati."
+            fi
+          fi
+
+          {
+            echo "BAKASU_REPO_RESOLVED=${BAKASU_REPO}"
+            echo "BAKASU_COMMIT=${BAKASU_COMMIT}"
+            echo "BAKASU_REF_LABEL=${BAKASU_REF_LABEL}"
+            echo "SUSFS_REPO_RESOLVED=${SUSFS_REPO}"
+            echo "SUSFS_COMMIT=${SUSFS_COMMIT}"
+            echo "SUSFS_REF_LABEL=${SUSFS_REF_LABEL}"
+            echo "BAKASU_APK_URL=${BAKASU_APK_URL}"
+            echo "BAKASU_APK_NAME=${BAKASU_APK_NAME}"
+            echo "BAKASU_RELEASE_TAG=${BAKASU_RELEASE_TAG}"
+          } >> "$GITHUB_ENV"
+
+          {
+            echo "### Komponen yang dipakai"
+            echo ""
+            echo "| Komponen | Ref | Commit |"
+            echo "|---|---|---|"
+            echo "| BakaSU | \`${BAKASU_REF_LABEL}\` | \`${BAKASU_COMMIT}\` |"
+            echo "| SUSFS 4.14 (NonGKI port) | \`${SUSFS_REF_LABEL}\` | \`${SUSFS_COMMIT}\` |"
+            if [ -n "$BAKASU_RELEASE_TAG" ]; then
+              echo "| BakaSU Manager APK | \`${BAKASU_RELEASE_TAG}\` | \`${BAKASU_APK_NAME}\` |"
+            fi
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "BakaSU commit : $BAKASU_COMMIT ($BAKASU_REF_LABEL)"
+          echo "SUSFS commit  : $SUSFS_COMMIT ($SUSFS_REF_LABEL)"
+          echo "Manager APK   : ${BAKASU_APK_NAME:-tidak tersedia}"
+
+      - name: Download toolchain Clang 10.0.6 + Android GCC 4.9
+        env:
+          TOOLCHAIN_DIR: ${{ runner.temp }}/toolchain
+        run: |
+          set -euo pipefail
+          mkdir -p "$TOOLCHAIN_DIR/clang" "$TOOLCHAIN_DIR/gcc64"
+          dl() {
+            curl -fL --retry 5 --retry-delay 3 --retry-all-errors --connect-timeout 30 "$1" -o "$2"
+          }
+          dl "$CLANG_URL" /tmp/clang10.tar.gz
+          dl "$GCC64_URL" /tmp/gcc64.tar.gz
+          tar -xzf /tmp/clang10.tar.gz -C "$TOOLCHAIN_DIR/clang" --strip-components=1
+          tar -xzf /tmp/gcc64.tar.gz -C "$TOOLCHAIN_DIR/gcc64" --strip-components=1
+          rm -f /tmp/clang10.tar.gz /tmp/gcc64.tar.gz
+          # Wrapper clang prebuilt memakai shebang "#!/usr/bin/env python"
+          if ! command -v python >/dev/null 2>&1; then
+            sudo ln -sf "$(command -v python3)" /usr/local/bin/python
+          fi
+
+          export PATH="$TOOLCHAIN_DIR/clang/bin:$TOOLCHAIN_DIR/gcc64/bin:$PATH"
+          CLANG_VER="$(clang --version | head -n 1)"
+          echo "$CLANG_VER"
+          echo "$CLANG_VER" | grep -q 'clang version 10\.0\.6' || {
+            echo "::error::Clang yang terdownload bukan 10.0.6: $CLANG_VER"
+            exit 1
+          }
+          aarch64-linux-android-as --version | head -n 1
+          ld.lld --version | head -n 1
+
+          {
+            echo "$TOOLCHAIN_DIR/clang/bin"
+            echo "$TOOLCHAIN_DIR/gcc64/bin"
+          } >> "$GITHUB_PATH"
+
+      - name: Clone kernel source
+        env:
+          KERNEL_REPO_IN: ${{ inputs.kernel_repo }}
+          KERNEL_BRANCH_IN: ${{ inputs.kernel_branch }}
+          DEFCONFIG_IN: ${{ inputs.defconfig }}
+        run: |
+          set -euo pipefail
+          rm -rf kernel
+          if [ -n "$KERNEL_BRANCH_IN" ]; then
+            git clone --depth 1 --single-branch -b "$KERNEL_BRANCH_IN" "$KERNEL_REPO_IN" kernel
+          else
+            git clone --depth 1 --single-branch "$KERNEL_REPO_IN" kernel
           fi
           cd kernel
-          KERNEL_ROOT="$PWD"
+          git log -1 --format='Kernel commit: %H%nSubject: %s%nDate: %cd' --date=iso
 
-          # ============================================================ 2. DEFCONFIG ==
-          log "Detecting defconfig"
-          DEFCONFIG=""
-          for cand in \
-              arch/arm64/configs/vendor/marble_defconfig \
-              arch/arm64/configs/marble_defconfig \
-              arch/arm64/configs/vendor/waipio_defconfig \
-              arch/arm64/configs/waipio_defconfig \
-              arch/arm64/configs/vendor/marble-perf_defconfig
-          do
-              if [ -f "$cand" ]; then DEFCONFIG="$cand"; break; fi
-          done
-          [ -n "$DEFCONFIG" ] || DEFCONFIG="$(find arch/arm64/configs -maxdepth 2 -name '*marble*defconfig' | head -1)"
-          [ -n "$DEFCONFIG" ] || die "defconfig for marble not found"
-          log "defconfig = $DEFCONFIG"
+          KVER=$(awk '/^VERSION[[:space:]]*=/{v=$3} /^PATCHLEVEL[[:space:]]*=/{p=$3} END{print v"."p}' Makefile)
+          KSUB=$(awk '/^SUBLEVEL[[:space:]]*=/{print $3}' Makefile)
+          if [ "$KVER" != "4.14" ]; then
+            echo "::error::Workflow ini untuk kernel 4.14 (terdeteksi: ${KVER:-tidak diketahui})"
+            exit 1
+          fi
 
-          # ========================================================= 3. KERNELSU-NEXT ==
-          log "KernelSU-Next — legacy setup"
-          if [ ! -d KernelSU ]; then
-              curl -LSs "$KSU_SETUP_URL" | bash -s legacy
+          DEF_PATH=$(find arch/arm64/configs -name "$DEFCONFIG_IN" | head -n 1)
+          if [ -z "$DEF_PATH" ]; then
+            echo "::error::Defconfig '$DEFCONFIG_IN' tidak ditemukan di arch/arm64/configs"
+            ls arch/arm64/configs
+            exit 1
+          fi
+
+          {
+            echo "KERNEL_VERSION=${KVER}"
+            echo "KERNEL_SUBLEVEL=${KSUB}"
+            echo "KERNEL_COMMIT=$(git rev-parse HEAD)"
+            echo "DEFCONFIG_FILE=${DEF_PATH}"
+            echo "DEFCONFIG_REL=${DEF_PATH#arch/arm64/configs/}"
+          } >> "$GITHUB_ENV"
+          echo "Kernel ${KVER}.${KSUB} | defconfig: ${DEF_PATH}"
+
+      - name: Perbaikan kompatibilitas source (4.14 + Clang modern)
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, sys
+
+          def prepend_once(path, marker, header):
+              if not os.path.isfile(path):
+                  return False
+              s = open(path, errors='surrogateescape').read()
+              if marker in s:
+                  return False
+              open(path, 'w', errors='surrogateescape').write(header + s)
+              return True
+
+          # 1) SBalance butuh definisi struct cpufreq_policy (lupa include di source)
+          p = 'kernel/irq/sbalance.c'
+          if os.path.isfile(p):
+              s = open(p).read()
+              if 'cpufreq_cpu_get' in s and 'linux/cpufreq.h' not in s:
+                  if '#include <linux/irq.h>' in s:
+                      s = s.replace('#include <linux/irq.h>',
+                                    '#include <linux/irq.h>\n#include <linux/cpufreq.h>', 1)
+                  else:
+                      s = '#include <linux/cpufreq.h>\n' + s
+                  open(p, 'w').write(s)
+                  print('Perbaikan: include cpufreq.h ditambahkan ke kernel/irq/sbalance.c')
+
+          # 2) drvgen MTK: pastikan dtboimg.cfg.tmp selalu ada ketika daftar DTBO kosong
+          p = 'scripts/drvgen/drvgen.mk'
+          if os.path.isfile(p):
+              s = open(p).read()
+              needle = '$(foreach f,$(ABS_DTB_FILES),$(call mk_dtboimg_cfg,$(f),$@.tmp))'
+              if '\t@touch $@.tmp' not in s and ('\t' + needle) in s:
+                  s = s.replace('\t' + needle, '\t' + needle + '\n\t@touch $@.tmp', 1)
+                  open(p, 'w').write(s)
+                  print('Perbaikan: rule dtboimg.cfg di scripts/drvgen/drvgen.mk')
+
+          # 3) Lepas -Werror telanjang di Makefile vendor supaya warning compiler baru
+          #    / opsi hardening tidak menggagalkan build. -Werror=spesifik di top-level
+          #    Makefile tetap dipertahankan.
+          pat = re.compile(r'(?<![-\w])-Werror(?![=\w-])')
+          changed = []
+          for root, dirs, files in os.walk('.'):
+              dirs[:] = [d for d in dirs if d not in ('.git', 'out', 'KernelSU')]
+              for name in files:
+                  if name not in ('Makefile', 'Kbuild'):
+                      continue
+                  fp = os.path.join(root, name)
+                  try:
+                      s = open(fp, errors='surrogateescape').read()
+                  except Exception:
+                      continue
+                  s2 = pat.sub('', s)
+                  if s2 != s:
+                      open(fp, 'w', errors='surrogateescape').write(s2)
+                      changed.append(fp)
+          print(f'Perbaikan: -Werror telanjang dilepas dari {len(changed)} Makefile/Kbuild vendor')
+
+          # 4) FORTIFY false-positive Clang pada array dinamis di 2 file vendor.
+          #    Workflow build juga punya fallback otomatis kalau masih ada file lain.
+          if os.environ.get('SECURITY_PROFILE', 'balanced') != 'off':
+              targets = [
+                  'drivers/misc/mediatek/video/mt6768/dispsys/ddp_met.c',
+                  'drivers/misc/mediatek/connectivity/wlan/core/gen4m/os/linux/gl_qa_agent.c',
+              ]
+              for t in targets:
+                  if prepend_once(t, '__NO_FORTIFY',
+                                  '/* Clang FORTIFY false-positive; FORTIFY tetap aktif untuk file lain. */\n#define __NO_FORTIFY 1\n'):
+                      print(f'Perbaikan: __NO_FORTIFY untuk {t}')
+          PY
+
+      - name: Integrasi BakaSU (clone full history)
+        if: env.ROOT_SOLUTION == 'bakasu'
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          rm -rf KernelSU drivers/kernelsu
+          # Full clone: Kbuild BakaSU butuh jumlah commit & .git untuk version code
+          git clone "$BAKASU_REPO_RESOLVED" KernelSU
+          git -C KernelSU fetch --tags --force origin '+refs/heads/*:refs/remotes/origin/*'
+          if ! git -C KernelSU cat-file -e "${BAKASU_COMMIT}^{commit}" 2>/dev/null; then
+            git -C KernelSU fetch origin "$BAKASU_COMMIT"
+          fi
+          if ! git -C KernelSU cat-file -e "${BAKASU_COMMIT}^{commit}" 2>/dev/null; then
+            echo "::error::Commit BakaSU ${BAKASU_COMMIT} tidak ditemukan di repo."
+            exit 1
+          fi
+          git -C KernelSU checkout --force "$BAKASU_COMMIT"
+          test -d KernelSU/.git
+
+          ln -sfn ../KernelSU/kernel drivers/kernelsu
+          grep -q 'obj-$(CONFIG_KSU) += kernelsu/' drivers/Makefile \
+            || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          if ! grep -q 'source "drivers/kernelsu/Kconfig"' drivers/Kconfig; then
+            awk '
+              { line[NR] = $0 }
+              END {
+                last = 0
+                for (i = 1; i <= NR; i++) if (line[i] ~ /^endmenu[[:space:]]*$/) last = i
+                if (last == 0) { print "endmenu tidak ditemukan di drivers/Kconfig" > "/dev/stderr"; exit 1 }
+                for (i = 1; i <= NR; i++) {
+                  if (i == last) print "source \"drivers/kernelsu/Kconfig\""
+                  print line[i]
+                }
+              }
+            ' drivers/Kconfig > drivers/Kconfig.tmp
+            mv drivers/Kconfig.tmp drivers/Kconfig
+          fi
+
+          test -e drivers/kernelsu/Kconfig
+          test -f drivers/kernelsu/Kbuild || test -f drivers/kernelsu/Makefile
+          grep -q 'source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+
+          KSU_COUNT=$(git -C KernelSU rev-list --count HEAD)
+          KSU_VERSION_CODE=$((30000 + KSU_COUNT + 700))
+          KSU_DESCRIBE=$(git -C KernelSU describe --tags --always 2>/dev/null || git -C KernelSU rev-parse --short=8 HEAD)
+          {
+            echo "ROOT_VERSION_USED=${KSU_DESCRIBE}"
+            echo "ROOT_COMMIT_USED=$(git -C KernelSU rev-parse HEAD)"
+            echo "ROOT_VERSION_CODE=${KSU_VERSION_CODE}"
+          } >> "$GITHUB_ENV"
+          echo "BakaSU: ${KSU_DESCRIBE} @ $(git -C KernelSU rev-parse --short=12 HEAD) (version code ${KSU_VERSION_CODE})"
+
+      - name: Patch SUSFS 4.14 + inline hook BakaSU
+        if: env.ROOT_SOLUTION == 'bakasu'
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          SUSFS_DIR="$RUNNER_TEMP/susfs-src"
+          rm -rf "$SUSFS_DIR"
+          git init -q "$SUSFS_DIR"
+          git -C "$SUSFS_DIR" remote add origin "$SUSFS_REPO_RESOLVED"
+          if ! git -C "$SUSFS_DIR" fetch -q --depth 1 origin "$SUSFS_COMMIT"; then
+            echo "Fetch commit SUSFS gagal; coba fetch branch mainline/main..."
+            git -C "$SUSFS_DIR" fetch -q origin mainline || git -C "$SUSFS_DIR" fetch -q origin main
+          fi
+          if ! git -C "$SUSFS_DIR" cat-file -e "${SUSFS_COMMIT}^{commit}" 2>/dev/null; then
+            echo "::error::Commit SUSFS ${SUSFS_COMMIT} tidak ditemukan di $SUSFS_REPO_RESOLVED."
+            exit 1
+          fi
+          git -C "$SUSFS_DIR" checkout -q --detach "$SUSFS_COMMIT"
+
+          PATCH_FILE="$SUSFS_DIR/Patches/Patch/susfs_patch_to_4.14.patch"
+          HOOK_SCRIPT="$SUSFS_DIR/Patches/susfs_inline_hook_patches.sh"
+          if [ ! -f "$PATCH_FILE" ] || [ ! -f "$HOOK_SCRIPT" ]; then
+            echo "::error::File patch SUSFS 4.14 tidak ditemukan di $SUSFS_REPO_RESOLVED@$SUSFS_COMMIT. Gunakan repo JackA1ltman/NonGKI_Kernel_Build_2nd."
+            exit 1
+          fi
+          echo "Patch: $PATCH_FILE"
+
+          echo "=== Apply patch kernel SUSFS ==="
+          set +e
+          patch -p1 --forward --fuzz=3 --no-backup-if-mismatch < "$PATCH_FILE" > "$RUNNER_TEMP/susfs-patch.log" 2>&1
+          rc=$?
+          set -e
+          if [ "$rc" -ne 0 ] || find . -name '*.rej' -not -path './KernelSU/*' -print -quit | grep -q .; then
+            echo "=== Ringkasan hunk bermasalah ==="
+            grep -E 'FAILED|Reversed|can.t find|Skipping|Hunk' "$RUNNER_TEMP/susfs-patch.log" | tail -n 60 || true
+            find . -name '*.rej' -not -path './KernelSU/*' -print || true
+            echo "::error::Patch SUSFS 4.14 gagal diterapkan (rc=$rc)."
+            exit 1
+          fi
+
+          echo "=== Apply inline hook BakaSU ==="
+          bash "$HOOK_SCRIPT" > "$RUNNER_TEMP/susfs-hook.log" 2>&1 || {
+            cat "$RUNNER_TEMP/susfs-hook.log"
+            echo "::error::susfs_inline_hook_patches.sh gagal."
+            exit 1
+          }
+          grep -E 'Patched|failed|removed|Warning' "$RUNNER_TEMP/susfs-hook.log" | tail -n 30 || true
+          echo "SUSFS $(grep -m1 '^#define SUSFS_VERSION' include/linux/susfs.h || true)"
+
+      - name: Fix hook SUSFS untuk 4.14 + BakaSU terbaru
+        if: env.ROOT_SOLUTION == 'bakasu'
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, sys
+
+          # 1) BakaSU terbaru: ksu_handle_sys_read(unsigned int fd, char __user **buf, size_t *count)
+          p = 'fs/read_write.c'
+          s = open(p).read()
+          three_arg = False
+          for root, dirs, files in os.walk('KernelSU/kernel'):
+              for name in files:
+                  if not name.endswith(('.c', '.h')):
+                      continue
+                  try:
+                      t = open(os.path.join(root, name), errors='replace').read()
+                  except Exception:
+                      continue
+                  if re.search(r'int\s+ksu_handle_sys_read\s*\(\s*unsigned\s+int\s+fd\s*,\s*char\s+__user\s*\*\*\s*buf_ptr', t):
+                      three_arg = True
+                      break
+              if three_arg:
+                  break
+          if three_arg:
+              s = s.replace(
+                  'extern __attribute__((cold)) int ksu_handle_sys_read(unsigned int fd);',
+                  'extern __attribute__((cold)) int ksu_handle_sys_read(unsigned int fd, char __user **buf_ptr, size_t *count_ptr);')
+              s = s.replace('ksu_handle_sys_read(fd);', 'ksu_handle_sys_read(fd, &buf, &count);')
+              open(p, 'w').write(s)
+              if 'ksu_handle_sys_read(fd, &buf, &count);' not in s:
+                  sys.exit('::error::Gagal menyesuaikan ksu_handle_sys_read 3 argumen di fs/read_write.c')
+              print('Fix: ksu_handle_sys_read 3 argumen disesuaikan')
+          else:
+              print('Info: signature ksu_handle_sys_read 1 argumen (dibiarkan)')
+
+          # 2) Jack's SUS_MAP hunk mengasumsikan smap_gather_stats() signature kernel baru.
+          #    Di 4.14 fungsinya void -> sembunyikan VMA dengan return.
+          p = 'fs/proc/task_mmu.c'
+          s = open(p).read()
+          if 'goto skip_sus_map_walk;' in s:
+              start = s.index('#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n\tif (vma->vm_file')
+              end_marker = 'goto skip_sus_map_walk;\n\t}\n#endif\n'
+              end = s.index(end_marker, start) + len(end_marker)
+              s = s[:start] + (
+                  '#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n'
+                  '\t/* 4.14 smap_gather_stats() is void: just skip this vma. */\n'
+                  '\tif (vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))\n'
+                  '\t\treturn;\n'
+                  '#endif\n'
+              ) + s[end:]
+              s = s.replace('#ifdef CONFIG_KSU_SUSFS_SUS_MAP\nskip_sus_map_walk:\n#endif\n', '')
+              needle = (
+                  'static int show_smap(struct seq_file *m, void *v)\n{\n'
+                  '\tstruct vm_area_struct *vma = v;\n'
+                  '\tstruct mem_size_stats mss;\n'
+              )
+              marker = (
+                  '#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n'
+                  '\tif (vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))\n'
+                  '\t\treturn 0;\n'
+                  '#endif\n'
+              )
+              if needle in s and marker not in s:
+                  s = s.replace(needle, needle + '\n' + marker, 1)
+              open(p, 'w').write(s)
+              print('Fix: SUS_MAP 4.14 di fs/proc/task_mmu.c')
+          if 'skip_sus_map_walk' in s:
+              sys.exit('::error::Masih ada skip_sus_map_walk yang tidak valid di fs/proc/task_mmu.c')
+
+          # 3) Field cpu_prefer di task_struct (kalau source memakai guard lama)
+          p = 'include/linux/sched.h'
+          if os.path.isfile(p):
+              s = open(p).read()
+              s2 = re.sub(r'#ifdef CONFIG_MTK_TASK_TURBO(\n\s*int\s+cpu_prefer;)',
+                          r'#ifdef CONFIG_MTK_SCHED_BOOST\1', s, count=1)
+              if s2 != s:
+                  open(p, 'w').write(s2)
+                  print('Fix: guard cpu_prefer -> CONFIG_MTK_SCHED_BOOST')
+
+          # 4) Pastikan semua hook yang dicek BakaSU inline_hook_check.mk ada
+          required = [
+              ('ksu_handle_execveat', 'fs/exec.c'),
+              ('ksu_handle_faccessat', 'fs/open.c'),
+              ('ksu_handle_sys_read', 'fs/read_write.c'),
+              ('ksu_handle_stat', 'fs/stat.c'),
+              ('ksu_handle_vfs_fstat', 'fs/stat.c'),
+              ('ksu_handle_sys_reboot', 'kernel/reboot.c'),
+              ('ksu_handle_setresuid', 'kernel/sys.c'),
+              ('ksu_handle_input_handle_event', 'drivers/input/input.c'),
+          ]
+          missing = []
+          for sym, path in required:
+              if not os.path.isfile(path) or sym not in open(path, errors='replace').read():
+                  missing.append(f'{sym} di {path}')
+          if missing:
+              sys.exit('::error::Hook BakaSU hilang: ' + ', '.join(missing))
+          print('Semua hook BakaSU inline ditemukan.')
+          PY
+
+      - name: Terapkan konfigurasi kernel (BakaSU/SUSFS, TCP, keamanan, MIUI 14)
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          export PATH="$RUNNER_TEMP/toolchain/clang/bin:$RUNNER_TEMP/toolchain/gcc64/bin:$PATH"
+          if printf 'int f(void){int x; return x;}\n' | clang -O2 -ftrivial-auto-var-init=zero -x c -c - -o /dev/null >/dev/null 2>&1 \
+             || printf 'int f(void){int x; return x;}\n' | clang -O2 -ftrivial-auto-var-init=zero -enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang -x c -c - -o /dev/null >/dev/null 2>&1; then
+            export INIT_STACK_ZERO_OK=true
           else
-              log "KernelSU/ exists — skipping setup"
+            export INIT_STACK_ZERO_OK=false
+          fi
+          echo "INIT_STACK_ZERO_OK=${INIT_STACK_ZERO_OK}" >> "$GITHUB_ENV"
+          export ROOT_SOLUTION SECURITY_PROFILE DEFAULT_TCP_CONG
+          python3 - <<'PY'
+          import os, re, sys
+          path = os.environ['DEFCONFIG_FILE']
+          s = open(path).read()
+
+          def set_cfg(s, key, val):
+              if val == 'n':
+                  if re.search(rf'^{re.escape(key)}=', s, re.M):
+                      s = re.sub(rf'^{re.escape(key)}=.*$', f'# {key} is not set', s, flags=re.M)
+                  elif not re.search(rf'^# {re.escape(key)} is not set$', s, re.M):
+                      s += f'# {key} is not set\n'
+                  return s
+              if re.search(rf'^{re.escape(key)}=', s, re.M):
+                  s = re.sub(rf'^{re.escape(key)}=.*$', f'{key}={val}', s, flags=re.M)
+              elif re.search(rf'^# {re.escape(key)} is not set$', s, re.M):
+                  s = re.sub(rf'^# {re.escape(key)} is not set$', f'{key}={val}', s, flags=re.M)
+              else:
+                  s += f'{key}={val}\n'
+              return s
+
+          root = os.environ['ROOT_SOLUTION']
+          prof = os.environ['SECURITY_PROFILE']
+          tcp = os.environ['DEFAULT_TCP_CONG']
+          init_zero = os.environ.get('INIT_STACK_ZERO_OK') == 'true'
+
+          cfgs = []
+          # --- BakaSU + SUSFS ---
+          if root == 'bakasu':
+              cfgs += [
+                  ('CONFIG_KSU', 'y'),
+                  ('CONFIG_KSU_SUSFS', 'y'),
+                  ('CONFIG_KSU_MULTI_MANAGER_SUPPORT', 'y'),
+                  ('CONFIG_KSU_DEBUG', 'n'),
+                  ('CONFIG_KSU_DISABLE_MANAGER', 'n'),
+                  ('CONFIG_KSU_DISABLE_POLICY', 'n'),
+                  ('CONFIG_KSU_TRACEPOINT_HOOK', 'n'),
+                  ('CONFIG_KSU_MANUAL_HOOK', 'n'),
+                  ('CONFIG_KALLSYMS', 'y'),
+                  ('CONFIG_KALLSYMS_ALL', 'y'),
+                  ('CONFIG_THREAD_INFO_IN_TASK', 'y'),
+                  ('CONFIG_KSU_SUSFS_SUS_PATH', 'y'),
+                  ('CONFIG_KSU_SUSFS_SUS_MOUNT', 'y'),
+                  ('CONFIG_KSU_SUSFS_SUS_KSTAT', 'y'),
+                  ('CONFIG_KSU_SUSFS_SPOOF_UNAME', 'y'),
+                  ('CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS', 'y'),
+                  ('CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG', 'y'),
+                  ('CONFIG_KSU_SUSFS_OPEN_REDIRECT', 'y'),
+                  ('CONFIG_KSU_SUSFS_SUS_MAP', 'y'),
+                  ('CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER', 'y'),
+                  ('CONFIG_KSU_SUSFS_ENABLE_LOG', 'n'),
+              ]
+
+          # --- TCP congestion control: Westwood + BBR + CUBIC built-in ---
+          cfgs += [
+              ('CONFIG_TCP_CONG_ADVANCED', 'y'),
+              ('CONFIG_TCP_CONG_CUBIC', 'y'),
+              ('CONFIG_TCP_CONG_WESTWOOD', 'y'),
+              ('CONFIG_TCP_CONG_BBR', 'y'),
+              ('CONFIG_NET_SCHED', 'y'),
+              ('CONFIG_NET_SCH_FQ', 'y'),
+              ('CONFIG_NET_SCH_FQ_CODEL', 'y'),
+              ('CONFIG_DEFAULT_BIC', 'n'),
+              ('CONFIG_DEFAULT_CUBIC', 'n'),
+              ('CONFIG_DEFAULT_WESTWOOD', 'n'),
+              ('CONFIG_DEFAULT_BBR', 'n'),
+          ]
+          if tcp == 'bbr':
+              cfgs += [('CONFIG_DEFAULT_BBR', 'y'), ('CONFIG_DEFAULT_TCP_CONG', '"bbr"')]
+          elif tcp == 'westwood':
+              cfgs += [('CONFIG_DEFAULT_WESTWOOD', 'y'), ('CONFIG_DEFAULT_TCP_CONG', '"westwood"')]
+          elif tcp == 'cubic':
+              cfgs += [('CONFIG_DEFAULT_CUBIC', 'y'), ('CONFIG_DEFAULT_TCP_CONG', '"cubic"')]
+          else:
+              sys.exit(f'::error::default_tcp_cong tidak dikenal: {tcp}')
+
+          # --- SELinux / sandbox selalu dipertahankan ---
+          cfgs += [
+              ('CONFIG_SECURITY', 'y'),
+              ('CONFIG_SECURITY_NETWORK', 'y'),
+              ('CONFIG_SECURITY_SELINUX', 'y'),
+              ('CONFIG_SECURITY_SELINUX_BOOTPARAM', 'n'),
+              ('CONFIG_SECURITY_SELINUX_DISABLE', 'n'),
+              ('CONFIG_DEFAULT_SECURITY_SELINUX', 'y'),
+              ('CONFIG_SECURITY_SELINUX_DEVELOP', 'y'),
+              ('CONFIG_SECCOMP', 'y'),
+              ('CONFIG_SECCOMP_FILTER', 'y'),
+          ]
+
+          # --- KSPP hardening (balanced / strict) ---
+          if prof in ('balanced', 'strict'):
+              cfgs += [
+                  ('CONFIG_FORTIFY_SOURCE', 'y'),
+                  ('CONFIG_SLAB_FREELIST_RANDOM', 'y'),
+                  ('CONFIG_SLAB_FREELIST_HARDENED', 'y'),
+                  ('CONFIG_HARDENED_USERCOPY', 'y'),
+                  ('CONFIG_DEBUG_WX', 'y'),
+                  ('CONFIG_BUG_ON_DATA_CORRUPTION', 'y'),
+                  ('CONFIG_SCHED_STACK_END_CHECK', 'y'),
+                  ('CONFIG_SECURITY_DMESG_RESTRICT', 'y'),
+                  ('CONFIG_BPF_UNPRIV_DEFAULT_OFF', 'y'),
+                  ('CONFIG_SECURITY_YAMA', 'y'),
+                  ('CONFIG_REFCOUNT_FULL', 'y'),
+                  ('CONFIG_CC_STACKPROTECTOR_STRONG', 'y'),
+                  ('CONFIG_RANDOMIZE_BASE', 'y'),
+                  ('CONFIG_RANDOMIZE_MODULE_REGION_FULL', 'y'),
+                  ('CONFIG_UNMAP_KERNEL_AT_EL0', 'y'),
+                  ('CONFIG_HARDEN_BRANCH_PREDICTOR', 'y'),
+                  ('CONFIG_ARM64_PAN', 'y'),
+                  ('CONFIG_ARM64_UAO', 'y'),
+                  ('CONFIG_ARM64_SSBD', 'y'),
+                  ('CONFIG_BPF_JIT_ALWAYS_ON', 'y'),
+                  ('CONFIG_IKHEADERS', 'n'),
+              ]
+          if prof == 'strict':
+              cfgs += [
+                  ('CONFIG_INIT_ON_ALLOC_DEFAULT_ON', 'y'),
+                  ('CONFIG_INIT_ON_FREE_DEFAULT_ON', 'y'),
+              ]
+              if init_zero:
+                  cfgs += [
+                      ('CONFIG_INIT_STACK_NONE', 'n'),
+                      ('CONFIG_INIT_STACK_ALL_ZERO', 'y'),
+                  ]
+              else:
+                  print('Info: Clang ini belum mendukung -ftrivial-auto-var-init=zero; INIT_STACK_ALL_ZERO dilewati.')
+          elif prof == 'off':
+              print('Info: security_profile=off; opsi hardening tambahan tidak dipaksakan.')
+
+          # --- Kompatibilitas stock MIUI 14 / Android 13 (selene) ---
+          cfgs += [
+              ('CONFIG_LOCALVERSION', '"-perf"'),
+              ('CONFIG_LOCALVERSION_AUTO', 'n'),
+              ('CONFIG_MODULES', 'y'),
+              ('CONFIG_MODVERSIONS', 'y'),
+              ('CONFIG_TRIM_UNUSED_KSYMS', 'n'),
+              ('CONFIG_MODULE_SIG', 'n'),
+              ('CONFIG_MICROTRUST_TEE_SUPPORT', 'y'),
+              ('CONFIG_MICROTRUST_TEE_VERSION', '"300"'),
+          ]
+
+          for k, v in cfgs:
+              s = set_cfg(s, k, v)
+          open(path, 'w').write(s)
+          print(f'Defconfig diperbarui: {path} ({len(cfgs)} opsi)')
+          PY
+
+          export PATH="$RUNNER_TEMP/toolchain/clang/bin:$RUNNER_TEMP/toolchain/gcc64/bin:$PATH"
+          MAKE_ARGS=(O=out ARCH=arm64 LLVM=1 CROSS_COMPILE=aarch64-linux-android- CLANG_TRIPLE=aarch64-linux-gnu- HOSTCC=gcc HOSTCXX=g++)
+          rm -rf out
+          make "${MAKE_ARGS[@]}" "$DEFCONFIG_REL"
+          make "${MAKE_ARGS[@]}" olddefconfig
+          grep -E '^CONFIG_(KSU|KSU_SUSFS|TCP_CONG_(CUBIC|WESTWOOD|BBR)|DEFAULT_TCP_CONG|SECURITY_SELINUX|LOCALVERSION|MICROTRUST_TEE_VERSION)=' out/.config | head -n 40 || true
+
+      - name: Audit konfigurasi kernel
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, sys
+
+          cfg = {}
+          for line in open('out/.config', errors='replace'):
+              line = line.strip()
+              if line.startswith('CONFIG_'):
+                  k, _, v = line.partition('=')
+                  cfg[k] = v
+              elif line.startswith('# CONFIG_') and line.endswith(' is not set'):
+                  cfg[line[2:-len(' is not set')]] = 'n'
+
+          root = os.environ['ROOT_SOLUTION']
+          prof = os.environ['SECURITY_PROFILE']
+          tcp = os.environ['DEFAULT_TCP_CONG']
+          init_zero = os.environ.get('INIT_STACK_ZERO_OK') == 'true'
+
+          errors = []
+          def need(key, val, label=None):
+              got = cfg.get(key)
+              if got != val:
+                  errors.append(f'{label or key}: harus {val}, dapat {got}')
+
+          # Kompatibilitas MIUI 14 stock
+          need('CONFIG_LOCALVERSION', '"-perf"')
+          need('CONFIG_LOCALVERSION_AUTO', 'n')
+          need('CONFIG_MODULES', 'y')
+          need('CONFIG_MODVERSIONS', 'y')
+          need('CONFIG_MODULE_SIG', 'n')
+          need('CONFIG_MICROTRUST_TEE_SUPPORT', 'y')
+          need('CONFIG_MICROTRUST_TEE_VERSION', '"300"')
+
+          # SELinux / sandbox
+          need('CONFIG_SECURITY', 'y')
+          need('CONFIG_SECURITY_SELINUX', 'y')
+          need('CONFIG_SECURITY_SELINUX_DISABLE', 'n')
+          need('CONFIG_DEFAULT_SECURITY_SELINUX', 'y')
+          need('CONFIG_SECCOMP_FILTER', 'y')
+
+          # TCP
+          for k in ('CONFIG_TCP_CONG_ADVANCED', 'CONFIG_TCP_CONG_CUBIC',
+                    'CONFIG_TCP_CONG_WESTWOOD', 'CONFIG_TCP_CONG_BBR',
+                    'CONFIG_NET_SCHED', 'CONFIG_NET_SCH_FQ', 'CONFIG_NET_SCH_FQ_CODEL'):
+              need(k, 'y')
+          need('CONFIG_DEFAULT_TCP_CONG', f'"{tcp}"')
+          need({'bbr': 'CONFIG_DEFAULT_BBR', 'westwood': 'CONFIG_DEFAULT_WESTWOOD',
+                'cubic': 'CONFIG_DEFAULT_CUBIC'}[tcp], 'y')
+
+          if root == 'bakasu':
+              need('CONFIG_KSU', 'y')
+              need('CONFIG_KSU_SUSFS', 'y')
+              need('CONFIG_KSU_MANUAL_HOOK', 'n')
+              need('CONFIG_KSU_TRACEPOINT_HOOK', 'n')
+              need('CONFIG_KALLSYMS', 'y')
+              need('CONFIG_KALLSYMS_ALL', 'y')
+              need('CONFIG_THREAD_INFO_IN_TASK', 'y')
+              for k in ('CONFIG_KSU_SUSFS_SUS_PATH', 'CONFIG_KSU_SUSFS_SUS_MOUNT',
+                        'CONFIG_KSU_SUSFS_SUS_KSTAT', 'CONFIG_KSU_SUSFS_SPOOF_UNAME',
+                        'CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS',
+                        'CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG',
+                        'CONFIG_KSU_SUSFS_OPEN_REDIRECT', 'CONFIG_KSU_SUSFS_SUS_MAP',
+                        'CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER'):
+                  need(k, 'y')
+              need('CONFIG_KSU_SUSFS_ENABLE_LOG', 'n')
+
+          if prof in ('balanced', 'strict'):
+              for k in ('CONFIG_FORTIFY_SOURCE', 'CONFIG_SLAB_FREELIST_RANDOM',
+                        'CONFIG_SLAB_FREELIST_HARDENED', 'CONFIG_HARDENED_USERCOPY',
+                        'CONFIG_DEBUG_WX', 'CONFIG_BUG_ON_DATA_CORRUPTION',
+                        'CONFIG_SCHED_STACK_END_CHECK', 'CONFIG_SECURITY_DMESG_RESTRICT',
+                        'CONFIG_BPF_UNPRIV_DEFAULT_OFF', 'CONFIG_SECURITY_YAMA',
+                        'CONFIG_REFCOUNT_FULL', 'CONFIG_CC_STACKPROTECTOR_STRONG',
+                        'CONFIG_RANDOMIZE_BASE', 'CONFIG_RANDOMIZE_MODULE_REGION_FULL',
+                        'CONFIG_UNMAP_KERNEL_AT_EL0', 'CONFIG_HARDEN_BRANCH_PREDICTOR',
+                        'CONFIG_ARM64_PAN', 'CONFIG_ARM64_UAO', 'CONFIG_ARM64_SSBD',
+                        'CONFIG_BPF_JIT_ALWAYS_ON'):
+                  need(k, 'y')
+              need('CONFIG_IKHEADERS', 'n')
+          if prof == 'strict':
+              need('CONFIG_INIT_ON_ALLOC_DEFAULT_ON', 'y')
+              need('CONFIG_INIT_ON_FREE_DEFAULT_ON', 'y')
+              if init_zero:
+                  need('CONFIG_INIT_STACK_ALL_ZERO', 'y')
+
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as sm:
+              sm.write('### Audit konfigurasi\n\n')
+              sm.write('| Pemeriksaan | Status |\n|---|---|\n')
+              sm.write(f'| MIUI 14 compat (LOCALVERSION -perf, MODVERSIONS, TEE 300, tanpa MODULE_SIG) | {"OK" if not errors else "ADA MASALAH"} |\n')
+              sm.write(f'| SELinux + seccomp | {"OK" if not errors else "ADA MASALAH"} |\n')
+              sm.write(f'| TCP default `{tcp}` + Westwood/BBR/CUBIC built-in + fq/fq_codel | {"OK" if not errors else "ADA MASALAH"} |\n')
+              if root == 'bakasu':
+                  sm.write(f'| BakaSU SUSFS inline hook + stealth config | {"OK" if not errors else "ADA MASALAH"} |\n')
+              sm.write(f'| Profil keamanan `{prof}` | {"OK" if not errors else "ADA MASALAH"} |\n\n')
+
+          if errors:
+              for e in errors:
+                  print('::error::' + e)
+              sys.exit(1)
+          print('Audit konfigurasi OK')
+          for k in sorted(cfg):
+              if any(k.startswith(p) for p in ('CONFIG_KSU', 'CONFIG_DEFAULT_TCP_CONG',
+                                               'CONFIG_SECURITY_SELINUX', 'CONFIG_FORTIFY_SOURCE')):
+                  print(f'  {k}={cfg[k]}')
+          PY
+
+      - name: Build kernel (Image.gz-dtb)
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          export PATH="$RUNNER_TEMP/toolchain/clang/bin:$RUNNER_TEMP/toolchain/gcc64/bin:$PATH"
+          export KBUILD_BUILD_USER="SeaKernel-CI"
+          export KBUILD_BUILD_HOST="github-actions"
+          export KBUILD_BUILD_TIMESTAMP="$(date -u '+%a %b %d %H:%M:%S UTC %Y')"
+
+          MAKE_ARGS=(O=out ARCH=arm64 LLVM=1 CROSS_COMPILE=aarch64-linux-android- CLANG_TRIPLE=aarch64-linux-gnu- HOSTCC=gcc HOSTCXX=g++)
+          VENDOR_INCLUDES="-I$PWD/drivers/misc/mediatek/include -I$PWD/drivers/misc/mediatek/include/mt-plat -I$PWD/drivers/misc/mediatek/mtprof -I$PWD/drivers/misc/mediatek/sched -I$PWD/drivers/misc/mediatek/base/power/mcdi/include"
+          KCFLAGS="$VENDOR_INCLUDES -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=int-conversion -Wno-error=incompatible-pointer-types -Wno-error=incompatible-function-pointer-types -Wno-error=strict-prototypes -Wno-error=date-time"
+
+          : > build.log
+          for attempt in 1 2 3 4; do
+            echo "=== Build attempt ${attempt} ==="
+            set +e
+            make "${MAKE_ARGS[@]}" -j"$(( $(nproc) + 1 ))" KCFLAGS="$KCFLAGS" Image.gz-dtb 2>&1 | tee -a build.log
+            rc=${PIPESTATUS[0]}
+            set -e
+            if [ "$rc" -eq 0 ]; then
+              echo "::notice::Kernel berhasil dibuild pada percobaan ${attempt}"
+              break
+            fi
+            if [ "$attempt" -eq 4 ]; then
+              echo "::error::Build kernel gagal (exit ${rc}) setelah ${attempt} percobaan."
+              exit "$rc"
+            fi
+
+            PATCHED_LIST="$RUNNER_TEMP/fortify-fixed.txt"
+            : > "$PATCHED_LIST"
+            python3 - build.log >> "$PATCHED_LIST" <<'PY' || true
+          import glob, os, re, sys
+          log = open(sys.argv[1], errors='replace').read()
+          if not re.search(r'__((read|write)_overflow[23]?)', log):
+              sys.exit(0)
+          objs = set()
+          lines = log.splitlines()
+          for i, ln in enumerate(lines):
+              if 'undefined symbol:' in ln and re.search(r'__(read|write)_overflow', ln):
+                  for j in range(i + 1, min(i + 8, len(lines))):
+                      m = re.search(r'>>>\s+([^\s:]+\.o):', lines[j])
+                      if m:
+                          objs.add(m.group(1))
+          changed = []
+          for obj in sorted(objs):
+              rel = obj[4:] if obj.startswith('out/') else obj
+              if rel.startswith('./'):
+                  rel = rel[2:]
+              cand = re.sub(r'\.o$', '.c', rel)
+              if not os.path.isfile(cand):
+                  base = os.path.basename(rel)
+                  stem = base[:-2] if base.endswith('.o') else base
+                  hits = [h for h in glob.glob('**/' + stem + '.c', recursive=True)
+                          if not h.startswith('out/') and not h.startswith('KernelSU/')]
+                  if not hits:
+                      continue
+                  cand = hits[0]
+              if cand.startswith('out/') or cand.startswith('KernelSU/'):
+                  continue
+              s = open(cand, errors='surrogateescape').read()
+              if '__NO_FORTIFY' in s:
+                  continue
+              open(cand, 'w', errors='surrogateescape').write(
+                  '/* Clang FORTIFY false-positive; FORTIFY tetap aktif untuk file lain. */\n'
+                  '#define __NO_FORTIFY 1\n' + s)
+              changed.append(cand)
+          for c in changed:
+              print(c)
+          PY
+
+            if [ ! -s "$PATCHED_LIST" ]; then
+              echo "::error::Build gagal dan bukan karena FORTIFY overflow yang bisa di-workaround otomatis. Cek build.log."
+              exit "$rc"
+            fi
+            echo "FORTIFY fallback: rebuild tanpa fortify untuk file:"
+            cat "$PATCHED_LIST"
+          done
+
+          test -s build.log
+          echo "=== Ringkasan log BakaSU/SUSFS ==="
+          grep -E 'BakaSU version|Supported Managers|SuSFS Inline hook|SUSFS_VERSION|hook|found' build.log | head -n 40 || true
+
+      - name: Verifikasi hasil build
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          export PATH="$RUNNER_TEMP/toolchain/clang/bin:$RUNNER_TEMP/toolchain/gcc64/bin:$PATH"
+          IMG="out/arch/arm64/boot/Image.gz-dtb"
+          if [ ! -s "$IMG" ]; then
+            echo "::error::Kernel image $IMG tidak ditemukan"
+            find out/arch/arm64/boot -maxdepth 2 -type f | head -n 50 || true
+            exit 1
+          fi
+          test -s out/vmlinux
+          test -s out/arch/arm64/boot/dts/mediatek/mt6768.dtb
+          KERNEL_RELEASE="$(cat out/include/config/kernel.release)"
+          echo "Kernel release : $KERNEL_RELEASE"
+          echo "Image          : $IMG ($(du -h "$IMG" | cut -f1))"
+
+          if [ "$ROOT_SOLUTION" = "bakasu" ]; then
+            llvm-nm --defined-only out/vmlinux > "$RUNNER_TEMP/vmlinux.syms"
+            for sym in susfs_init susfs_show_version ksu_handle_execveat ksu_handle_faccessat \
+                       ksu_handle_stat ksu_handle_setresuid ksu_handle_sys_read \
+                       ksu_handle_vfs_fstat ksu_handle_sys_reboot ksu_handle_input_handle_event; do
+              if ! grep -qw "$sym" "$RUNNER_TEMP/vmlinux.syms"; then
+                echo "::error::Symbol $sym tidak ada di vmlinux"
+                exit 1
+              fi
+            done
+            grep -q 'BakaSU: using SuSFS Inline hook' build.log || {
+              echo "::error::BakaSU inline hook tidak aktif di log build"
+              exit 1
+            }
+            grep -qE 'SUSFS_VERSION: v[0-9]' build.log || {
+              echo "::error::Versi SUSFS tidak tercetak di log build"
+              exit 1
+            }
+            SUSFS_VERSION_STR="$(grep -m1 'SUSFS_VERSION:' build.log | sed 's/.*SUSFS_VERSION:[[:space:]]*//' | tr -d ' ')"
+            BAKASU_VERSION_STR="$(grep -m1 'BakaSU version name:' build.log | sed 's/.*BakaSU version name:[[:space:]]*//' || true)"
+            echo "BakaSU + SUSFS OK (${BAKASU_VERSION_STR:-?} / ${SUSFS_VERSION_STR})"
+            {
+              echo "BAKASU_VERSION_FROM_BUILD=${BAKASU_VERSION_STR:-unknown}"
+              echo "SUSFS_VERSION_FROM_BUILD=${SUSFS_VERSION_STR:-unknown}"
+            } >> "$GITHUB_ENV"
           fi
 
-          # ================================================================ 4. SUSFS ==
-          if [ "$ENABLE_SUSFS" = "1" ]; then
-              log "SUSFS patches"
-              SUSFS_DIR="$WORKDIR/susfs4ksu"
-              if [ ! -d "$SUSFS_DIR/.git" ]; then
-                  git clone --depth=1 "$SUSFS_REPO" "$SUSFS_DIR"
-              fi
-              KSU_PATCH="$SUSFS_DIR/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch"
-              if [ -f "$KSU_PATCH" ]; then
-                  cp "$KSU_PATCH" KernelSU/
-                  ( cd KernelSU && patch -p1 --forward < 10_enable_susfs_for_ksu.patch ) \
-                      || warn "KSU susfs patch had rejects — check KernelSU/*.rej"
-              fi
-              KERN_PATCH="$(find "$SUSFS_DIR/kernel_patches" -maxdepth 1 -name '50_add_susfs_in_kernel-*.patch' \
-                            | grep -E '5[._-]10' | head -1)"
-              [ -n "$KERN_PATCH" ] || KERN_PATCH="$(find "$SUSFS_DIR/kernel_patches" -maxdepth 1 -name '50_add_susfs_in_kernel-*.patch' | sort -V | head -1)"
-              if [ -n "$KERN_PATCH" ]; then
-                  cp "$KERN_PATCH" .
-                  patch -p1 --forward < "$(basename "$KERN_PATCH")" \
-                      || warn "kernel susfs patch had rejects — resolve before re-run"
-              else
-                  warn "no 50_add_susfs_in_kernel-*.patch found"
-              fi
-              cp -v "$SUSFS_DIR"/kernel_patches/fs/* fs/ 2>/dev/null || true
-              cp -v "$SUSFS_DIR"/kernel_patches/include/linux/* include/linux/ 2>/dev/null || true
+          grep -q '^CONFIG_TCP_CONG_BBR=y' out/.config
+          grep -q '^CONFIG_TCP_CONG_WESTWOOD=y' out/.config
+          grep -q "^CONFIG_DEFAULT_TCP_CONG=\"${DEFAULT_TCP_CONG}\"" out/.config
+          {
+            echo "KERNEL_RELEASE_FINAL=${KERNEL_RELEASE}"
+            echo "IMAGE_PATH=${IMG}"
+          } >> "$GITHUB_ENV"
+          {
+            echo "### Hasil verifikasi build"
+            echo ""
+            echo "- Kernel release: \`${KERNEL_RELEASE}\`"
+            echo "- Image: \`${IMG}\` ($(du -h "$IMG" | cut -f1))"
+            if [ "$ROOT_SOLUTION" = "bakasu" ]; then
+              echo "- BakaSU: \`${BAKASU_VERSION_STR:-?}\` (version code \`${ROOT_VERSION_CODE:-?}\`)"
+              echo "- SUSFS: \`${SUSFS_VERSION_STR}\`"
+            fi
+            echo "- TCP default: \`${DEFAULT_TCP_CONG}\` (BBR, Westwood, CUBIC built-in)"
+            echo "- Keamanan: \`${SECURITY_PROFILE}\`"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Package AnyKernel3 + BakaSU Manager APK
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          ARTIFACTS="$GITHUB_WORKSPACE/artifacts"
+          rm -rf "$ARTIFACTS"
+          mkdir -p "$ARTIFACTS"
+          IMG="out/arch/arm64/boot/Image.gz-dtb"
+          KERNEL_RELEASE="$(cat out/include/config/kernel.release | tr '/' '_')"
+          AK3="$RUNNER_TEMP/AnyKernel3"
+          rm -rf "$AK3"
+          git clone --depth 1 -b "$AK3_BRANCH" "$AK3_REPO" "$AK3"
+
+          cp "$IMG" "$AK3/Image.gz-dtb"
+          rm -f "$AK3/modules/system/lib/modules/placeholder" \
+                "$AK3/patch/placeholder" \
+                "$AK3/ramdisk/placeholder"
+
+          cat > "$AK3/anykernel.sh" <<'EOF'
+          ### AnyKernel3 Ramdisk Mod Script
+          ## osm0sis @ xda-developers
+
+          ### AnyKernel setup
+          # begin properties
+          properties() { '
+          kernel.string=Sea Kernel 4.14 (BakaSU + SUSFS + TCP BBR/Westwood) for Xiaomi Redmi 10 2022 (selene)
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=selene
+          device.name2=selenes
+          supported.versions=
+          supported.patchlevels=
+          '; } # end properties
+
+          ## boot shell variables
+          block=/dev/block/platform/bootdevice/by-name/boot;
+          is_slot_device=auto;
+          ramdisk_compression=auto;
+          patch_vbmeta_flag=auto;
+
+          ## AnyKernel methods (DO NOT CHANGE)
+          . tools/ak3-core.sh;
+
+          ## AnyKernel file attributes
+          set_perm_recursive 0 0 755 644 $ramdisk/*;
+          set_perm_recursive 0 0 750 750 $ramdisk/init* $ramdisk/sbin;
+          set_perm_recursive 0 0 755 644 $ramdisk/overlay.d/*;
+          set_perm_recursive 0 0 750 750 $ramdisk/overlay.d/init* $ramdisk/overlay.d/sbin;
+
+          ## AnyKernel boot install
+          dump_boot;
+          write_boot;
+          ## end boot install
+          EOF
+          chmod +x "$AK3/anykernel.sh"
+          bash -n "$AK3/anykernel.sh"
+
+          (
+            cd "$AK3"
+            zip -r9 "$ARTIFACTS/$ZIP_NAME" . \
+              -x '.git/*' -x '.github/*' -x 'README.md' -x '*.zip'
+          )
+          unzip -t "$ARTIFACTS/$ZIP_NAME" >/dev/null
+
+          cp "$IMG" "$ARTIFACTS/Image.gz-dtb"
+          cp out/.config "$ARTIFACTS/final.config"
+          cp build.log "$ARTIFACTS/build.log"
+          cp out/System.map "$ARTIFACTS/System.map" 2>/dev/null || true
+
+          if [ -n "${BAKASU_APK_URL:-}" ] && [ -n "${BAKASU_APK_NAME:-}" ]; then
+            if curl -fL --retry 4 --retry-delay 3 --retry-all-errors \
+                 -o "$ARTIFACTS/$BAKASU_APK_NAME" "$BAKASU_APK_URL"; then
+              echo "BakaSU Manager APK: $BAKASU_APK_NAME"
+            else
+              rm -f "$ARTIFACTS/$BAKASU_APK_NAME"
+              echo "::warning::Gagal download BakaSU Manager APK; ZIP kernel tetap tersedia."
+            fi
           fi
 
-          # ================================================== 5. FARIAN CPU GOVERNOR ==
-          if [ "$ENABLE_FARIAN" = "1" ]; then
-              log "Generating farian governor"
-              cat > drivers/cpufreq/cpufreq_farian.c <<'FARIAN_EOF'
-          // SPDX-License-Identifier: GPL-2.0-only
-          /*
-           * cpufreq_farian.c — "farian" cpufreq governor
-           *
-           * Minimal, low-latency governor: always requests policy->max while
-           * active. Exposes a per-policy sysfs "boost" toggle. Written for Kanha.
-           */
+          echo "Isi artifact:"
+          ls -lh "$ARTIFACTS"
+          echo "Isi ZIP (ringkas):"
+          unzip -l "$ARTIFACTS/$ZIP_NAME" | sed -n '1,25p'
 
-          #include <linux/cpufreq.h>
-          #include <linux/module.h>
-          #include <linux/slab.h>
-          #include <linux/kobject.h>
-          #include <linux/sysfs.h>
-
-          struct farian_tunables {
-              unsigned int boost;
-              struct kobject kobj;
-          };
-
-          static unsigned int farian_get(struct cpufreq_policy *policy,
-                         unsigned int cpu)
-          {
-              struct farian_tunables *t = policy->governor_data;
-
-              if (!t)
-                  return policy->max;
-
-              if (t->boost)
-                  return policy->max;
-
-              return policy->max;
-          }
-
-          static int farian_init(struct cpufreq_policy *policy)
-          {
-              struct farian_tunables *t;
-
-              t = kzalloc(sizeof(*t), GFP_KERNEL);
-              if (!t)
-                  return -ENOMEM;
-
-              t->boost = 1;
-              policy->governor_data = t;
-              return 0;
-          }
-
-          static void farian_exit(struct cpufreq_policy *policy)
-          {
-              kfree(policy->governor_data);
-              policy->governor_data = NULL;
-          }
-
-          static int farian_start(struct cpufreq_policy *policy)
-          {
-              return 0;
-          }
-
-          static void farian_stop(struct cpufreq_policy *policy)
-          {
-          }
-
-          static void farian_limits(struct cpufreq_policy *policy)
-          {
-              cpufreq_policy_apply_limits(policy);
-          }
-
-          static ssize_t boost_show(struct kobject *kobj,
-                        struct kobj_attribute *attr, char *buf)
-          {
-              struct farian_tunables *t = container_of(kobj, struct farian_tunables, kobj);
-
-              return sprintf(buf, "%u\n", t->boost);
-          }
-
-          static ssize_t boost_store(struct kobject *kobj,
-                         struct kobj_attribute *attr,
-                         const char *buf, size_t count)
-          {
-              struct farian_tunables *t = container_of(kobj, struct farian_tunables, kobj);
-              unsigned int val;
-
-              if (kstrtouint(buf, 0, &val))
-                  return -EINVAL;
-
-              t->boost = !!val;
-              return count;
-          }
-
-          static struct kobj_attribute farian_boost_attr =
-              __ATTR(boost, 0644, boost_show, boost_store);
-
-          static struct attribute *farian_attrs[] = {
-              &farian_boost_attr.attr,
-              NULL,
-          };
-
-          static const struct attribute_group farian_attr_group = {
-              .attrs = farian_attrs,
-          };
-
-          static struct cpufreq_governor farian_gov = {
-              .name       = "farian",
-              .owner      = THIS_MODULE,
-              .init       = farian_init,
-              .exit       = farian_exit,
-              .start      = farian_start,
-              .stop       = farian_stop,
-              .limits     = farian_limits,
-              .get        = farian_get,
-          };
-
-          static int __init farian_gov_init(void)
-          {
-              return cpufreq_register_governor(&farian_gov);
-          }
-
-          static void __exit farian_gov_exit(void)
-          {
-              cpufreq_unregister_governor(&farian_gov);
-          }
-
-          module_init(farian_gov_init);
-          module_exit(farian_gov_exit);
-
-          MODULE_AUTHOR("Kanha <[K]>");
-          MODULE_DESCRIPTION("farian cpufreq governor — Melt marble");
-          MODULE_LICENSE("GPL v2");
-          FARIAN_EOF
-
-              if ! grep -q 'CPU_FREQ_GOV_FARIAN' drivers/cpufreq/Kconfig; then
-                  cat >> drivers/cpufreq/Kconfig <<'KCONFIG_EOF'
-
-          config CPU_FREQ_GOV_FARIAN
-              tristate "'farian' cpufreq governor"
-              depends on CPU_FREQ
-              help
-                'farian' — a simple, low-latency governor that pins to policy->max.
-                Built for Kanha.
-          KCONFIG_EOF
-              fi
-
-              if ! grep -q 'cpufreq_farian.o' drivers/cpufreq/Makefile; then
-                  echo 'obj-$(CONFIG_CPU_FREQ_GOV_FARIAN)	+= cpufreq_farian.o' >> drivers/cpufreq/Makefile
-              fi
-
-              python3 - <<'PY_EOF'
-          import re, pathlib
-          p = pathlib.Path("drivers/cpufreq/cpufreq_farian.c")
-          src = p.read_text()
-          src = src.replace(
-          '''static int farian_start(struct cpufreq_policy *policy)
-          {
-              return 0;
-          }
-
-          static void farian_stop(struct cpufreq_policy *policy)
-          {
-          }
-          ''',
-          '''static int farian_start(struct cpufreq_policy *policy)
-          {
-              struct farian_tunables *t = policy->governor_data;
-              int ret;
-
-              if (!t)
-                  return 0;
-
-              ret = sysfs_create_group(&policy->kobj, &farian_attr_group);
-              if (ret)
-                  return ret;
-              return 0;
-          }
-
-          static void farian_stop(struct cpufreq_policy *policy)
-          {
-              struct farian_tunables *t = policy->governor_data;
-
-              if (!t)
-                  return;
-
-              sysfs_remove_group(&policy->kobj, &farian_attr_group);
-          }
-          ''')
-          p.write_text(src)
-          PY_EOF
-          fi
-
-          # ================================================================== 6. BBRv3 =
-          if [ "$ENABLE_BBRV3" = "1" ]; then
-              log "BBRv3 — replacing net/ipv4/tcp_bbr.c"
-              cp net/ipv4/tcp_bbr.c "$WORKDIR/tcp_bbr.c.orig"
-              if curl -fLSs "$BBRV3_SRC" -o net/ipv4/tcp_bbr.c; then
-                  log "BBRv3 source downloaded"
-              else
-                  warn "BBRv3 download failed — restoring original"
-                  mv "$WORKDIR/tcp_bbr.c.orig" net/ipv4/tcp_bbr.c
-              fi
-
-              if ! grep -q 'config TCP_CONG_BBR' net/ipv4/Kconfig; then
-                  cat >> net/ipv4/Kconfig <<'KCONFIG_EOF'
-
-          config TCP_CONG_BBR
-              tristate "BBR TCP"
-              default m
-              help
-                BBR congestion control (v3 source). Kanha's default.
-          KCONFIG_EOF
-              fi
-              if ! grep -q 'tcp_bbr.o' net/ipv4/Makefile; then
-                  echo 'obj-$(CONFIG_TCP_CONG_BBR) += tcp_bbr.o' >> net/ipv4/Makefile
-              fi
-          fi
-
-          # ================================================================ 7. CVE =====
-          if [ "$ENABLE_CVE" = "1" ]; then
-              log "DivestOS CVE patcher"
-              CVE_DIR="$WORKDIR/CVE_Checker"
-              if [ ! -d "$CVE_DIR/.git" ]; then
-                  git clone --depth=1 "$CVE_CHECKER_REPO" "$CVE_DIR" || warn "CVE_Checker clone failed"
-              fi
-              if [ -x "$CVE_DIR/CIP.sh" ]; then
-                  ( cd "$CVE_DIR" && DOS_PATCHER_INCLUSIVE_KERNEL="$KERNEL_ROOT" ./CIP.sh "$KERNEL_ROOT" ) \
-                      || warn "CIP.sh reported issues — review rejects in kernel tree"
-              else
-                  warn "CIP.sh not found — skipping CVE import"
-              fi
-          fi
-
-          # ============================================================== 8. DEFCONFIG =
-          log "Appending build config to $DEFCONFIG"
-          cat >> "$DEFCONFIG" <<'DEFCONFIG_EOF'
-
-          # ===== [K] / Kanha build overlay =====
-          CONFIG_KSU=y
-          CONFIG_KPROBES=y
-          CONFIG_KPROBE_EVENTS=y
-          CONFIG_KSU_KPROBE_HOOKS=y
-          # CONFIG_KSU_MANUAL_HOOK is not set
-
-          CONFIG_KSU_SUSFS=y
-          CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT=y
-          CONFIG_KSU_SUSFS_SUS_SU=n
-
-          CONFIG_CPU_FREQ_GOV_FARIAN=y
-          CONFIG_TCP_CONG_BBR=y
-          CONFIG_TCP_CONG_CUBIC=y
-          CONFIG_TCP_CONG_WESTWOOD=y
-          CONFIG_TCP_CONG_HTCP=y
-          CONFIG_DEFAULT_TCP_CONG="bbr"
-          DEFCONFIG_EOF
-
-          # ================================================================ 9. BUILD ===
-          log "Building"
-          export ARCH SUBARCH CROSS_COMPILE CC
-          export LLVM=1
-          export LLVM_IAS=1
-          mkdir -p "$OUT"
-
-          make O="$OUT" "$(basename "$DEFCONFIG")"
-          make O="$OUT" -j"$JOBS" 2>&1 | tee "$OUT/build.log"
-
-          IMG="$OUT/arch/arm64/boot/Image"
-          [ -f "$IMG" ] || IMG="$OUT/arch/arm64/boot/Image.gz"
-          [ -f "$IMG" ] || die "kernel Image not produced — inspect $OUT/build.log"
-
-          # =========================================================== 10. ANYKERNEL ===
-          log "Packaging AnyKernel3"
-          AK3="$WORKDIR/AnyKernel3"
-          if [ ! -d "$AK3/.git" ]; then
-              git clone --depth=1 -b "$ANYKERNEL_BRANCH" "$ANYKERNEL_REPO" "$AK3"
-          fi
-          cp "$IMG" "$AK3/Image"
-
-          if [ -d "$OUT/arch/arm64/boot/dts/vendor/qcom" ]; then
-              find "$OUT/arch/arm64/boot/dts/vendor/qcom" -name '*.dtb' -exec cp {} "$AK3/" \; 2>/dev/null || true
-          fi
-          if [ -f "$OUT/arch/arm64/boot/dtbo.img" ]; then cp "$OUT/arch/arm64/boot/dtbo.img" "$AK3/"; fi
-
-          ZIP_NAME="Melt-marble-ksun-susfs-farian-bbrv3-$(date +%Y%m%d-%H%M).zip"
-          ( cd "$AK3" && zip -r9 "$WORKDIR/$ZIP_NAME" . -x '.git/*' )
-
-          # ==================================================== 11. ReSuSFS (optional) ==
-          if [ "$ENABLE_RESUSFS_MODULE" = "1" ]; then
-              log "Fetching latest ReSuSFS release"
-              URL="$(curl -s https://api.github.com/repos/ahmed-alnassif/ReSuSFS/releases/latest \
-                     | grep -o 'https://[^"]*\.zip' | head -1)"
-              if [ -n "$URL" ]; then
-                  curl -L -o "$WORKDIR/ReSuSFS-latest.zip" "$URL"
-                  log "ReSuSFS saved to $WORKDIR/ReSuSFS-latest.zip"
-              else
-                  warn "could not resolve ReSuSFS release asset"
-              fi
-          fi
-
-          # ================================================================ 12. DONE ===
-          log "DONE — Kanha's build is ready"
-          echo "  Kernel zip : $WORKDIR/$ZIP_NAME"
-          echo "  Build log  : $OUT/build.log"
-          echo "  Rejects    : $(find . -name '*.rej' | wc -l) file(s)"
-
-      - name: Upload Artifacts
+      - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: Kernel-Build
+          name: SeaKernel-selene-${{ env.ROOT_TAG }}-${{ env.DEFAULT_TCP_CONG }}-${{ env.SEC_TAG }}
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build log kalau gagal
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-gagal-${{ github.run_number }}
           path: |
-            Melt-marble-*.zip
-            out/build.log
+            kernel/build.log
+            kernel/out/.config
+            artifacts/
+          if-no-files-found: ignore
           retention-days: 14
+
+      - name: Tulis ringkasan akhir
+        if: success()
+        env:
+          RUN_NUMBER: ${{ github.run_number }}
+          KERNEL_REPO_IN: ${{ inputs.kernel_repo }}
+          KERNEL_BRANCH_IN: ${{ inputs.kernel_branch }}
+          DEFCONFIG_IN: ${{ inputs.defconfig }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## Build selesai"
+            echo ""
+            echo "- Source: \`${KERNEL_REPO_IN}\` (\`${KERNEL_BRANCH_IN:-default}\`)"
+            echo "- Defconfig: \`${DEFCONFIG_IN}\`"
+            echo "- Kernel: \`${KERNEL_RELEASE_FINAL}\`"
+            echo "- ZIP: \`${ZIP_NAME}\`"
+            if [ "$ROOT_SOLUTION" = "bakasu" ]; then
+              echo "- BakaSU: commit \`${ROOT_COMMIT_USED}\` (version code \`${ROOT_VERSION_CODE}\`, \`${BAKASU_VERSION_FROM_BUILD}\`)"
+              echo "- SUSFS: commit \`${SUSFS_COMMIT}\` (\`${SUSFS_VERSION_FROM_BUILD}\`, patch 4.14 NonGKI)"
+            fi
+            echo ""
+            echo "### Cara flash"
+            echo "1. Download artifact ZIP AnyKernel3 (dan APK BakaSU Manager kalau tersedia)."
+            echo "2. Backup partisi boot dulu. Flash ZIP lewat recovery (TWRP/OrangeFox) atau aplikasi kernel manager (KernelSU/BakaSU Manager)."
+            echo "3. Reboot. Cek versi kernel: \`uname -r\` harus mengandung \`4.14.${KERNEL_SUBLEVEL}-perf\`."
+            echo "4. Untuk BakaSU: install APK BakaSU Manager, lalu verifikasi root & SUSFS aktif."
+            echo ""
+            echo "### Cek fitur setelah boot"
+            echo '```sh'
+            echo "sysctl net.ipv4.tcp_available_congestion_control   # harus ada bbr westwood cubic"
+            echo "sysctl net.ipv4.tcp_congestion_control             # default: ${DEFAULT_TCP_CONG}"
+            echo "getenforce                                         # Enforcing"
+            echo "cat /proc/version                                  # cek BakaSU/SUSFS"
+            echo '```'
+            echo ""
+            echo "Catatan: SUSFS butuh konfigurasi path/uname dari userspace (BakaSU Manager / modul SUSFS)."
+            echo "Kernel ini belum dites langsung di perangkat pada workflow run ini; selalu siapkan boot stock untuk recovery."
+          } >> "$GITHUB_STEP_SUMMARY"
