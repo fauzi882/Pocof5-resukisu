@@ -392,6 +392,15 @@ jobs:
                   open(p, 'w').write(s)
                   print('Perbaikan: rule dtboimg.cfg di scripts/drvgen/drvgen.mk')
 
+          # 2b) Clang 10 belum mengenal -Wno-unused-but-set-variable (penyebab error build).
+          p = 'drivers/misc/mediatek/typec/tcpc/Makefile'
+          if os.path.isfile(p):
+              s = open(p).read()
+              if '-Wno-unused-but-set-variable' in s:
+                  s = s.replace('-Wno-unused-but-set-variable', '').rstrip() + '\n'
+                  open(p, 'w').write(s)
+                  print('Perbaikan: hapus -Wno-unused-but-set-variable dari typec/tcpc/Makefile')
+
           # 3) Lepas -Werror telanjang di Makefile vendor supaya warning compiler baru
           #    / opsi hardening tidak menggagalkan build. -Werror=spesifik di top-level
           #    Makefile tetap dipertahankan.
@@ -914,7 +923,7 @@ jobs:
 
           MAKE_ARGS=(O=out ARCH=arm64 LLVM=1 CROSS_COMPILE=aarch64-linux-android- CLANG_TRIPLE=aarch64-linux-gnu- HOSTCC=gcc HOSTCXX=g++)
           VENDOR_INCLUDES="-I$PWD/drivers/misc/mediatek/include -I$PWD/drivers/misc/mediatek/include/mt-plat -I$PWD/drivers/misc/mediatek/mtprof -I$PWD/drivers/misc/mediatek/sched -I$PWD/drivers/misc/mediatek/base/power/mcdi/include"
-          KCFLAGS="$VENDOR_INCLUDES -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=int-conversion -Wno-error=incompatible-pointer-types -Wno-error=incompatible-function-pointer-types -Wno-error=strict-prototypes -Wno-error=date-time"
+          KCFLAGS="$VENDOR_INCLUDES -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=int-conversion -Wno-error=incompatible-pointer-types -Wno-error=incompatible-function-pointer-types -Wno-error=strict-prototypes -Wno-error=date-time -Wno-error=unknown-warning-option"
 
           : > build.log
           for attempt in 1 2 3 4; do
@@ -976,6 +985,9 @@ jobs:
 
             if [ ! -s "$PATCHED_LIST" ]; then
               echo "::error::Build gagal dan bukan karena FORTIFY overflow yang bisa di-workaround otomatis. Cek build.log."
+              grep -nE 'error:|Error [0-9]|undefined symbol|No such file|No rule' build.log | tail -n 25 | while IFS= read -r errline; do
+                echo "::error::${errline}"
+              done || true
               exit "$rc"
             fi
             echo "FORTIFY fallback: rebuild tanpa fortify untuk file:"
