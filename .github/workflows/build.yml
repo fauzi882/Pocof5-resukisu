@@ -7,6 +7,8 @@
 #
 # Toolchain  : Clang 10.0.6 (crDroid prebuilt) + Android GCC 4.9 binutils
 #              (aarch64) - sama dengan build.config.mtk.aarch64 stock.
+#              Link vmlinux memakai LLD dari paket Ubuntu (LLD 18), karena
+#              ld.lld 10.0.6 bawaan Clang 10 gagal link PIE (relokasi out of range).
 #              vDSO32 di-compile Clang dengan --target=arm-linux-gnueabi (lld).
 #
 # Catatan    :
@@ -150,7 +152,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             bc bison build-essential ca-certificates ccache cpio curl \
             device-tree-compiler file flex git libelf-dev libssl-dev \
-            libncurses-dev lz4 patch python3 rsync \
+            libncurses-dev lld lz4 patch python3 rsync \
             unzip xz-utils zip zlib1g-dev
 
       - name: Resolve versi BakaSU terbaru & commit SUSFS
@@ -307,7 +309,24 @@ jobs:
             exit 1
           }
           aarch64-linux-android-as --version | head -n 1
-          ld.lld --version | head -n 1
+
+          # Clang 10 bawaan punya ld.lld 10 yang bug saat link vmlinux -pie
+          # (R_AARCH64_ADR_PREL_PG_HI21 out of range). Pakai lld dari Ubuntu (18).
+          if [ -x /usr/bin/ld.lld ]; then
+            LLD_BIN="/usr/bin/ld.lld"
+          elif [ -x /usr/bin/ld.lld-18 ]; then
+            LLD_BIN="/usr/bin/ld.lld-18"
+          else
+            echo "::error::ld.lld (Ubuntu lld package) tidak ditemukan di /usr/bin"
+            exit 1
+          fi
+          LLD_VER="$("$LLD_BIN" --version | head -n 1)"
+          echo "Linker: $LLD_BIN -> $LLD_VER"
+          if echo "$LLD_VER" | grep -qE 'LLD (10|9|8|7|6|5|4|3)\.'; then
+            echo "::error::ld.lld terlalu lama ($LLD_VER); butuh LLD >= 11 untuk link PIE kernel"
+            exit 1
+          fi
+          echo "LD_LLD=$LLD_BIN" >> "$GITHUB_ENV"
 
           {
             echo "$TOOLCHAIN_DIR/clang/bin"
@@ -797,7 +816,7 @@ jobs:
           PY
 
           export PATH="$RUNNER_TEMP/toolchain/clang/bin:$RUNNER_TEMP/toolchain/gcc64/bin:$PATH"
-          MAKE_ARGS=(O=out ARCH=arm64 LLVM=1 CROSS_COMPILE=aarch64-linux-android- CLANG_TRIPLE=aarch64-linux-gnu- HOSTCC=gcc HOSTCXX=g++)
+          MAKE_ARGS=(O=out ARCH=arm64 LLVM=1 CROSS_COMPILE=aarch64-linux-android- CLANG_TRIPLE=aarch64-linux-gnu- LD="$LD_LLD" HOSTCC=gcc HOSTCXX=g++)
           rm -rf out
           make "${MAKE_ARGS[@]}" "$DEFCONFIG_REL"
           make "${MAKE_ARGS[@]}" olddefconfig
@@ -921,7 +940,7 @@ jobs:
           export KBUILD_BUILD_HOST="github-actions"
           export KBUILD_BUILD_TIMESTAMP="$(date -u '+%a %b %d %H:%M:%S UTC %Y')"
 
-          MAKE_ARGS=(O=out ARCH=arm64 LLVM=1 CROSS_COMPILE=aarch64-linux-android- CLANG_TRIPLE=aarch64-linux-gnu- HOSTCC=gcc HOSTCXX=g++)
+          MAKE_ARGS=(O=out ARCH=arm64 LLVM=1 CROSS_COMPILE=aarch64-linux-android- CLANG_TRIPLE=aarch64-linux-gnu- LD="$LD_LLD" HOSTCC=gcc HOSTCXX=g++)
           VENDOR_INCLUDES="-I$PWD/drivers/misc/mediatek/include -I$PWD/drivers/misc/mediatek/include/mt-plat -I$PWD/drivers/misc/mediatek/mtprof -I$PWD/drivers/misc/mediatek/sched -I$PWD/drivers/misc/mediatek/base/power/mcdi/include"
           KCFLAGS="$VENDOR_INCLUDES -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=int-conversion -Wno-error=incompatible-pointer-types -Wno-error=incompatible-function-pointer-types -Wno-error=strict-prototypes -Wno-error=date-time -Wno-error=unknown-warning-option"
 
